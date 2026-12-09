@@ -1,11 +1,8 @@
-﻿'use client';
+'use client';
 
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
-
-type Paragraph = { id: number; source: string; target: string; translated: boolean; autoTranslated: boolean };
-type Chapter = { id: number; name: string; paragraphs: Paragraph[]; sourceFull?: string; targetFull?: string; mode?: string };
-type Project = { id: number; name: string; author: string; status: string; chapters: Chapter[] };
+import { SEED_PROJECTS, loadProjects, saveProjects, type Paragraph, type Chapter, type Project } from '../../lib/seed';
 
 export default function EditorClient() {
   const router = useRouter();
@@ -19,15 +16,26 @@ export default function EditorClient() {
   const [activePara, setActivePara] = useState<number | null>(null);
   const saveTimer = useRef<NodeJS.Timeout | null>(null);
 
-  // --- Load state ---
+  // --- Load state with guaranteed seed fallback ---
   useEffect(() => {
     const user = localStorage.getItem('ntp_user');
     if (!user) { router.replace('/login'); return; }
 
-    const all: Project[] = JSON.parse(localStorage.getItem('ntp_projects') || '[]');
-    const activeId = Number(localStorage.getItem('ntp_active_project'));
-    const p = all.find(x => x.id === activeId) || all[0];
-    if (!p) { router.replace('/dashboard'); return; }
+    // loadProjects() always returns at least SEED_PROJECTS
+    const all: Project[] = loadProjects();
+    const activeIdRaw = localStorage.getItem('ntp_active_project');
+    const activeId = activeIdRaw ? Number(activeIdRaw) : all[0]?.id;
+
+    let p = all.find(x => x.id === activeId) || all[0];
+    if (!p) p = SEED_PROJECTS[0];
+
+    // Ensure chapters/paragraphs exist (defensive)
+    if (!p.chapters || p.chapters.length === 0) {
+      p = { ...p, chapters: SEED_PROJECTS[0].chapters };
+    }
+    if (!p.chapters[0].paragraphs || p.chapters[0].paragraphs.length === 0) {
+      p.chapters[0].paragraphs = SEED_PROJECTS[0].chapters[0].paragraphs;
+    }
 
     setProject(p);
     setApiKey(localStorage.getItem('ntp_gemini_key') || '');
@@ -42,11 +50,9 @@ export default function EditorClient() {
     if (!project) return;
     const next = updater(project);
     setProject(next);
-    localStorage.setItem('ntp_projects', JSON.stringify(
-      JSON.parse(localStorage.getItem('ntp_projects') || '[]').map((x: Project) =>
-        x.id === next.id ? next : x
-      )
-    ));
+    const all = loadProjects();
+    const replaced = all.map((x: Project) => x.id === next.id ? next : x);
+    saveProjects(replaced);
   };
 
   const scheduleSave = () => {
