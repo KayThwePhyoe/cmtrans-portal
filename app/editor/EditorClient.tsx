@@ -1,0 +1,387 @@
+﻿'use client';
+
+import { useState, useEffect, useRef } from 'react';
+import { useRouter } from 'next/navigation';
+
+type Paragraph = { id: number; source: string; target: string; translated: boolean; autoTranslated: boolean };
+type Chapter = { id: number; name: string; paragraphs: Paragraph[]; sourceFull?: string; targetFull?: string; mode?: string };
+type Project = { id: number; name: string; author: string; status: string; chapters: Chapter[] };
+
+export default function EditorClient() {
+  const router = useRouter();
+  const [project, setProject] = useState<Project | null>(null);
+  const [chapterIdx, setChapterIdx] = useState(0);
+  const [mode, setMode] = useState<'paragraph' | 'fulltext'>('paragraph');
+  const [apiKey, setApiKey] = useState('');
+  const [showSettings, setShowSettings] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  const [toast, setToast] = useState<{ msg: string; type: string } | null>(null);
+  const [activePara, setActivePara] = useState<number | null>(null);
+  const saveTimer = useRef<NodeJS.Timeout | null>(null);
+
+  // --- Load state ---
+  useEffect(() => {
+    const user = localStorage.getItem('ntp_user');
+    if (!user) { router.replace('/login'); return; }
+
+    const all: Project[] = JSON.parse(localStorage.getItem('ntp_projects') || '[]');
+    const activeId = Number(localStorage.getItem('ntp_active_project'));
+    const p = all.find(x => x.id === activeId) || all[0];
+    if (!p) { router.replace('/dashboard'); return; }
+
+    setProject(p);
+    setApiKey(localStorage.getItem('ntp_gemini_key') || '');
+    const savedMode = (p.chapters[0]?.mode as any) || 'paragraph';
+    setMode(savedMode);
+  }, [router]);
+
+  const currentChapter = project?.chapters?.[chapterIdx];
+
+  // --- Autosave ---
+  const persist = (updater: (p: Project) => Project) => {
+    if (!project) return;
+    const next = updater(project);
+    setProject(next);
+    localStorage.setItem('ntp_projects', JSON.stringify(
+      JSON.parse(localStorage.getItem('ntp_projects') || '[]').map((x: Project) =>
+        x.id === next.id ? next : x
+      )
+    ));
+  };
+
+  const scheduleSave = () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => {
+      persist(p => ({ ...p }));
+    }, 1000);
+  };
+
+  // --- Toast ---
+  const showToast = (msg: string, type: string = 'info') => {
+    setToast({ msg, type });
+    setTimeout(() => setToast(null), 2800);
+  };
+
+  // --- Translation via NEXT.js API route ---
+  const translateChunk = async (text: string): Promise<string | null> => {
+    const res = await fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, apiKey })
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err?.error || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return data.translation;
+  };
+
+  // --- Translate handlers ---
+  const translateParagraph = async (pid: number) => {
+    if (!currentChapter) return;
+    const para = currentChapter.paragraphs.find(p => p.id === pid);
+    if (!para) return;
+
+    setTranslating(true);
+    showToast('Translating...', 'info');
+    try {
+      const result = await translateChunk(para.source);
+      if (result) {
+        persist(p => ({
+          ...p,
+          chapters: p.chapters.map((c, i) => i === chapterIdx
+            ? { ...c, paragraphs: c.paragraphs.map(pp => pp.id === pid
+                ? { ...pp, target: result, translated: true, autoTranslated: true } : pp) }
+            : c)
+        }));
+        showToast('Done ✓', 'success');
+      }
+    } catch (e: any) {
+      showToast(e.message || 'Translation failed', 'error');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const translateAllParagraphs = async () => {
+    if (!confirm('Translate all untranslated paragraphs?')) return;
+    if (!currentChapter) return;
+    const pending = currentChapter.paragraphs.filter(p => !p.target.trim());
+    if (pending.length === 0) { showToast('All done', 'info'); return; }
+
+    setTranslating(true);
+    showToast(`Translating ${pending.length} paragraphs...`, 'info');
+    let done = 0;
+    for (const p of pending) {
+      try {
+        const result = await translateChunk(p.source);
+        if (result) {
+          persist(pr => ({
+            ...pr,
+            chapters: pr.chapters.map((c, i) => i === chapterIdx
+              ? { ...c, paragraphs: c.paragraphs.map(pp => pp.id === p.id
+                  ? { ...pp, target: result, translated: true, autoTranslated: true } : pp) }
+              : c)
+          }));
+        }
+      } catch (e) { /* skip */ }
+      done++;
+      showToast(`${Math.round((done / pending.length) * 100)}%`, 'info');
+      await new Promise(r => setTimeout(r, 150));
+    }
+    setTranslating(false);
+    showToast('Complete ✓', 'success');
+  };
+
+  const translateFulltext = async () => {
+    if (!currentChapter) return;
+    const source = currentChapter.sourceFull || currentChapter.paragraphs.map(p => p.source).join('\n\n');
+    if (!source.trim()) return;
+    if (currentChapter.targetFull?.trim()) {
+      if (!confirm('Overwrite existing translation?')) return;
+    }
+
+    setTranslating(true);
+    showToast('Translating full chapter (may take a while)...', 'info');
+    try {
+      const result = await translateChunk(source);
+      if (result) {
+        persist(p => ({
+          ...p,
+          chapters: p.chapters.map((c, i) => i === chapterIdx
+            ? { ...c, sourceFull: source, targetFull: result, autoTranslatedFull: true }
+            : c)
+        }));
+        showToast('Full chapter translated ✓', 'success');
+      }
+    } catch (e: any) {
+      showToast(e.message || 'Translation failed', 'error');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  // --- Fulltext mode handlers ---
+  const setFulltextTarget = (val: string) => {
+    if (!currentChapter) return;
+    persist(p => ({
+      ...p,
+      chapters: p.chapters.map((c, i) => i === chapterIdx
+        ? { ...c, targetFull: val, autoTranslatedFull: false }
+        : c)
+    }));
+    scheduleSave();
+  };
+
+  // --- Mode switch ---
+  const switchMode = () => {
+    if (!project || !currentChapter) return;
+    if (mode === 'paragraph') {
+      // Merge paragraphs → fulltext
+      const sourceFull = currentChapter.paragraphs.map(p => p.source).join('\n\n');
+      const targetFull = currentChapter.paragraphs.filter(p => p.target.trim()).map(p => p.target).join('\n\n');
+      persist(p => ({
+        ...p,
+        chapters: p.chapters.map((c, i) => i === chapterIdx
+          ? { ...c, sourceFull, targetFull, mode: 'fulltext' as const }
+          : c)
+      }));
+      setMode('fulltext');
+    } else {
+      persist(p => ({
+        ...p,
+        chapters: p.chapters.map((c, i) => i === chapterIdx
+          ? { ...c, mode: 'paragraph' as const }
+          : c)
+      }));
+      setMode('paragraph');
+    }
+  };
+
+  // --- Stats ---
+  const totalChunks = currentChapter?.paragraphs.length || 0;
+  const doneChunks = currentChapter?.paragraphs.filter(p => p.target.trim()).length || 0;
+  const progress = mode === 'fulltext'
+    ? (currentChapter?.targetFull?.trim() ? 100 : 0)
+    : totalChunks > 0 ? Math.round((doneChunks / totalChunks) * 100) : 0;
+
+  // --- Loading / guards ---
+  if (!project || !currentChapter) {
+    return <div className="min-h-screen bg-[var(--color-background)] flex items-center justify-center text-[var(--color-text-muted)]">Loading...</div>;
+  }
+
+  return (
+    <div className="min-h-screen bg-[var(--color-background)] flex flex-col">
+      {/* Nav */}
+      <nav className="border-b border-[var(--color-border)] bg-[var(--color-surface)]">
+        <div className="px-6 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <button onClick={() => router.replace('/dashboard')}
+                    className="w-9 h-9 rounded-xl bg-[var(--color-accent)] flex items-center justify-center text-white font-bold text-sm shadow-accent">←</button>
+            <div>
+              <div className="font-semibold text-[var(--color-text)]">{project.name}</div>
+              <div className="text-xs text-[var(--color-text-muted)]">Chapter {currentChapter.id} · {currentChapter.name}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={switchMode} className="btn-ghost">
+              {mode === 'paragraph' ? '📄 Paragraph Mode' : '📜 Fulltext Mode'}
+            </button>
+            {mode === 'paragraph' ? (
+              <button onClick={translateAllParagraphs} className="btn-primary !w-auto !px-4">
+                🤖 Translate All
+              </button>
+            ) : (
+              <button onClick={translateFulltext} className="btn-primary !w-auto !px-4">
+                🤖 Translate Full
+              </button>
+            )}
+            <button onClick={() => setShowSettings(true)} className="btn-ghost">⚙️</button>
+          </div>
+        </div>
+      </nav>
+
+      {/* Progress bar */}
+      <div className="h-1 bg-[var(--color-surface-2)]">
+        <div
+          className="h-full bg-[var(--color-accent)] transition-all"
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+
+      {/* Editor body */}
+      <div className="flex-1 flex gap-4 p-4 min-h-0">
+        {/* Source */}
+        <div className="flex-1 card overflow-hidden flex flex-col min-h-0">
+          <div className="px-4 py-3 border-b border-[var(--color-border)] flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-[var(--color-text-muted)]">中文 · Chinese</span>
+          </div>
+          <div className="flex-1 overflow-y-auto p-4">
+            {mode === 'fulltext' ? (
+              <div className="font-myanmar text-sm leading-relaxed text-[var(--color-text)] whitespace-pre-wrap bg-[var(--color-surface-2)] rounded-lg p-4 border border-[var(--color-border)]">
+                {currentChapter.sourceFull || currentChapter.paragraphs.map(p => p.source).join('\n\n')}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {currentChapter.paragraphs.map(p => (
+                  <div
+                    key={p.id}
+                    onClick={() => setActivePara(p.id)}
+                    className={`p-3 rounded-lg text-sm leading-relaxed cursor-pointer transition-colors border ${
+                      activePara === p.id
+                        ? 'bg-[var(--color-accent)]/10 border-[var(--color-accent)]'
+                        : p.target.trim()
+                          ? 'bg-emerald-500/5 border-emerald-500/25 text-[var(--color-text-muted)]'
+                          : 'bg-[var(--color-surface-2)] border-transparent hover:border-[var(--color-border)]'
+                    }`}
+                  >
+                    {p.source}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Target */}
+        <div className="flex-1 card overflow-hidden flex flex-col min-h-0">
+          <div className="px-4 py-3 border-b border-[var(--color-border)] flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wide text-[var(--color-text-muted)] font-myanmar">မြန်မာဘာသာ · Burmese</span>
+          </div>
+          <div className="flex-1 overflow-y-auto p-4">
+            {mode === 'fulltext' ? (
+              <textarea
+                className="font-myanmar w-full h-full min-h-[400px] bg-[var(--color-surface-2)] border border-[var(--color-border)] focus:border-[var(--color-accent)] focus:outline-none rounded-lg p-4 text-sm leading-relaxed resize-none text-[var(--color-text)]"
+                placeholder="မြန်မာဘာသာပြန်ရေးပါ... / Type your Burmese translation here..."
+                value={currentChapter.targetFull || ''}
+                onChange={e => setFulltextTarget(e.target.value)}
+              />
+            ) : (
+              <div className="space-y-2">
+                {currentChapter.paragraphs.map(p => (
+                  <div key={p.id} className="flex gap-2">
+                    <textarea
+                      className={`font-myanmar flex-1 min-h-[60px] rounded-lg p-3 text-sm leading-relaxed resize-y border focus:border-[var(--color-accent)] focus:outline-none bg-[var(--color-surface-2)] ${
+                        p.autoTranslated ? 'border-[var(--color-warning)]/60' : 'border-[var(--color-border)]'
+                      } text-[var(--color-text)]`}
+                      placeholder="မြန်မာဘာသာပြန်ရေးပါ..."
+                      value={p.target || ''}
+                      onChange={e => {
+                        const val = e.target.value;
+                        persist(pr => ({
+                          ...pr,
+                          chapters: pr.chapters.map((c, i) => i === chapterIdx
+                            ? { ...c, paragraphs: c.paragraphs.map(pp => pp.id === p.id
+                                ? { ...pp, target: val, translated: !!val.trim(), autoTranslated: false } : pp) }
+                            : c)
+                        }));
+                        scheduleSave();
+                      }}
+                      onFocus={() => setActivePara(p.id)}
+                    />
+                    <button
+                      onClick={() => translateParagraph(p.id)}
+                      disabled={translating}
+                      className="shrink-0 px-3 py-2 rounded-lg bg-[var(--color-accent)]/15 hover:bg-[var(--color-accent)]/25 text-[var(--color-accent-light)] border border-[var(--color-accent)]/40 text-xs font-medium disabled:opacity-40 transition-colors"
+                      title="Translate"
+                    >
+                      →
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Settings modal */}
+      {showSettings && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => setShowSettings(false)}>
+          <div className="card w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-bold">Translation Settings</h2>
+              <button onClick={() => setShowSettings(false)} className="text-[var(--color-text-muted)] hover:text-[var(--color-text)] text-xl leading-none">×</button>
+            </div>
+            <div>
+              <label className="field-label">Gemini API Key</label>
+              <input
+                type="password"
+                className="w-full px-4 py-2.5 rounded-lg bg-[var(--color-surface-2)] border border-[var(--color-border)] text-sm text-[var(--color-text)] focus:border-[var(--color-accent)] focus:outline-none font-mono"
+                placeholder="AIza..."
+                value={apiKey}
+                onChange={e => setApiKey(e.target.value)}
+              />
+              <p className="text-[11px] text-[var(--color-text-muted)] mt-2">
+                Get one free at <a className="text-[var(--color-accent-light)] hover:underline" href="https://aistudio.google.com/apikey" target="_blank">aistudio.google.com/apikey</a>
+              </p>
+            </div>
+            <button
+              onClick={() => {
+                localStorage.setItem('ntp_gemini_key', apiKey);
+                showToast('Settings saved ✓', 'success');
+                setShowSettings(false);
+              }}
+              className="btn-primary mt-6"
+            >
+              Save Settings
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Toast */}
+      {toast && (
+        <div className={`fixed bottom-6 right-6 px-4 py-3 rounded-lg text-sm font-medium shadow-lg ${
+          toast.type === 'error' ? 'bg-[var(--color-danger)]'
+          : toast.type === 'success' ? 'bg-[var(--color-success)]'
+          : toast.type === 'warning' ? 'bg-[var(--color-warning)] text-black'
+          : 'bg-[var(--color-accent)]'
+        } text-white z-50`}>
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}

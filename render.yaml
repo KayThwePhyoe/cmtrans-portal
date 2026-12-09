@@ -1,0 +1,14 @@
+# Render deployment for Next.js
+services:
+  - name: cmtrans-novel-portal
+    type: web
+    env: node
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: NODE_ENV
+        value: production
+    healthCheckPath: /api/health
+    region: singapore
