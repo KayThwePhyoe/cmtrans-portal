@@ -82,6 +82,10 @@ export default function EditorClient() {
       throw new Error(err?.error || `HTTP ${res.status}`);
     }
     const data = await res.json();
+    // Notify if fallback was used (MyMemory instead of Gemini)
+    if (data?.engine === 'mymemory') {
+      showToast('⚠️ Gemini 不可用 — 用了免费 MyMemory 翻译（质量较低）', 'info');
+    }
     return data.translation;
   };
 

@@ -1,18 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-/**
- * POST /api/translate
- *
- * Body: { text: string, apiKey?: string }
- *   - apiKey is optional. If omitted, uses GEMINI_API_KEY env var (preferred).
- *   - Providing apiKey via body lets users supply their own key from browser.
- *
- * Uses Gemini generateContent API to translate Chinese → Burmese.
- *
- * Deploy note (Render):
- *   Set GEMINI_API_KEY in Render service env vars.
- */
-
 const SYSTEM_PROMPT = `You are a professional Chinese-to-Burmese (မြန်မာဘာသာ) translator
 specializing in novel / literary translation.
 
@@ -23,6 +10,61 @@ Rules:
 4. Keep proper nouns (personal names, place names) consistent.
 5. Preserve paragraph breaks and line structure.
 6. Do NOT include the original Chinese in your output.`;
+
+/**
+ * MyMemory free translator — no API key, no geographic restrictions.
+ * Quality is lower than Gemini but works everywhere.
+ */
+async function translateWithMyMemory(text: string): Promise<string | null> {
+  try {
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=zh|my`;
+    const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const result = data?.responseData?.translatedText;
+    if (!result || typeof result !== 'string') return null;
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Gemini translator — premium quality, may be geo-restricted.
+ */
+async function translateWithGemini(text: string, apiKey: string): Promise<{ ok: true; text: string; model: string } | { ok: false; error: string }> {
+  const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: `${SYSTEM_PROMPT}\n\n${text}` }] }],
+        generationConfig: { temperature: 0.7, maxOutputTokens: 8192 }
+      }),
+      signal: AbortSignal.timeout(120_000)
+    });
+
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      const msg = err?.error?.message || `HTTP ${resp.status}`;
+      return { ok: false, error: msg };
+    }
+
+    const data = await resp.json();
+    const translation = (data?.candidates?.[0]?.content?.parts || [])
+      .map((p: any) => p?.text || '')
+      .join('')
+      .trim();
+
+    if (!translation) return { ok: false, error: 'Empty response from Gemini' };
+    return { ok: true, text: translation, model };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || 'Network error' };
+  }
+}
 
 export async function POST(request: NextRequest) {
   try {
@@ -35,59 +77,50 @@ export async function POST(request: NextRequest) {
     }
 
     const apiKey = process.env.GEMINI_API_KEY || userKey;
-    if (!apiKey) {
+    const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+
+    // Try Gemini first (best quality)
+    if (apiKey) {
+      const gemini = await translateWithGemini(text, apiKey);
+      if (gemini.ok) {
+        return NextResponse.json(
+          { translation: gemini.text, model: gemini.model, engine: 'gemini' },
+          { headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+
+      // Location not supported → fall back silently
+      const errMsg = gemini.error.toLowerCase();
+      const isGeoBlocked = errMsg.includes('location') && errMsg.includes('not support');
+      const isKeyInvalid = errMsg.includes('api key not valid') || errMsg.includes('apikey');
+
+      if (isKeyInvalid && !process.env.GEMINI_API_KEY) {
+        // User-supplied key is invalid — tell them
+        return NextResponse.json(
+          { error: '❌ API Key 无效 — 请检查 Key 是否正确，或去 aistudio.google.com/apikey 重新生成' },
+          { status: 401 }
+        );
+      }
+
+      console.warn('[translate] Gemini failed, falling back to MyMemory:', gemini.error);
+    }
+
+    // Fallback: MyMemory (free, global, no key)
+    const myMemory = await translateWithMyMemory(text);
+    if (myMemory) {
       return NextResponse.json(
-        { error: 'Gemini API key not configured. Set GEMINI_API_KEY env var or provide one in settings.' },
-        { status: 401 }
+        { translation: myMemory, model: 'mymemory', engine: 'mymemory', note: 'Gemini unavailable — used free fallback' },
+        { headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
-    // Pick model — try latest Pro, fall back to Flash for safety
-    const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120_000);
-
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: `${SYSTEM_PROMPT}\n\n${text}` }] }],
-        generationConfig: {
-          temperature: 0.7,
-          maxOutputTokens: 8192
-        }
-      }),
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      console.error('[translate] Gemini error:', err);
-      const msg = err?.error?.message || `Gemini API error (${resp.status})`;
-      return NextResponse.json({ error: msg }, { status: resp.status });
-    }
-
-    const data = await resp.json();
-    const translation: string = (data?.candidates?.[0]?.content?.parts || [])
-      .map((p: any) => p?.text || '')
-      .join('')
-      .trim();
-
-    if (!translation) {
-      return NextResponse.json({ error: 'Empty response from Gemini' }, { status: 502 });
-    }
-
-    return NextResponse.json({ translation, model }, {
-      headers: { 'Cache-Control': 'no-store' }
-    });
+    // Both failed
+    return NextResponse.json(
+      { error: '翻译服务暂时不可用，请稍后再试' },
+      { status: 502 }
+    );
   } catch (e: any) {
     console.error('[translate] exception:', e);
-    if (e?.name === 'AbortError') {
-      return NextResponse.json({ error: 'Request timed out (120s)' }, { status: 504 });
-    }
     return NextResponse.json(
       { error: e?.message || 'Internal error' },
       { status: 500 }
@@ -100,6 +133,7 @@ export async function GET() {
     ok: true,
     service: 'cmtrans-novel-portal',
     hasGeminiKey: !!process.env.GEMINI_API_KEY,
-    model: process.env.GEMINI_MODEL || 'gemini-2.0-flash'
+    model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+    fallback: 'mymemory (always available)'
   });
 }
