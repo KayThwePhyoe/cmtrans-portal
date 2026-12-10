@@ -16,6 +16,7 @@ export default function EditorClient() {
   const [toast, setToast] = useState<{ msg: string; type: string } | null>(null);
   const [activePara, setActivePara] = useState<number | null>(null);
   const saveTimer = useRef<NodeJS.Timeout | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // --- Load state with guaranteed seed fallback ---
   useEffect(() => {
@@ -166,6 +167,94 @@ export default function EditorClient() {
       showToast(e.message || 'Translation failed', 'error');
     } finally {
       setTranslating(false);
+    }
+  };
+
+  // --- File upload (.txt novel → paragraphs) ---
+  const splitIntoParagraphs = (text: string): string[] => {
+    // Normalize line endings
+    let normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+
+    // Split on double newlines (typical paragraph separator)
+    let parts = normalized.split(/\n\s*\n/).map(s => s.trim()).filter(s => s.length > 0);
+
+    // If too few paragraphs, try splitting on Chinese sentence-ending punctuation
+    if (parts.length <= 3) {
+      const sentenceSplit = normalized.split(/(?<=[。！？.!?])\s*\n/);
+      if (sentenceSplit.length > parts.length) {
+        parts = sentenceSplit.map(s => s.trim()).filter(s => s.length > 0);
+      }
+    }
+
+    // If still too few, try splitting by characters (long paragraphs)
+    if (parts.length <= 3) {
+      // Split long text by sentence endings
+      parts = normalized
+        .split(/(?<=[。！？.!?])\s*/)
+        .map(s => s.trim())
+        .filter(s => s.length > 1);
+    }
+
+    return parts;
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    // Validate
+    if (!file.name.match(/\.(txt|md|text)$/i)) {
+      showToast('Please upload a .txt or .md file', 'error');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      showToast('File too large (max 5MB)', 'error');
+      return;
+    }
+
+    const confirmMsg = `Upload "${file.name}"?\nThis will REPLACE current chapter's content with the new text.`;
+    if (!confirm(confirmMsg)) {
+      // Reset input so same file can be selected again
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+
+    try {
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const text = (ev.target?.result as string) || '';
+        const paragraphs = splitIntoParagraphs(text);
+
+        if (paragraphs.length === 0) {
+          showToast('File is empty', 'warning');
+          return;
+        }
+
+        // Build new Paragraph array
+        const newParas: Paragraph[] = paragraphs.map((src, i) => ({
+          id: Date.now() + i,
+          source: src,
+          target: '',
+          translated: false,
+          autoTranslated: false
+        }));
+
+        persist(p => ({
+          ...p,
+          chapters: p.chapters.map((c, i) => i === chapterIdx
+            ? { ...c, paragraphs: newParas, sourceFull: text, targetFull: undefined }
+            : c)
+        }));
+
+        // Force paragraph mode since we have paragraphs now
+        setMode('paragraph');
+        showToast(`Imported ${paragraphs.length} paragraphs from ${file.name} ✓`, 'success');
+      };
+      reader.readAsText(file, 'UTF-8');
+    } catch (err: any) {
+      showToast(err.message || 'Failed to read file', 'error');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
@@ -346,6 +435,7 @@ export default function EditorClient() {
                 🤖 Translate Full
               </button>
             )}
+            <button onClick={() => fileInputRef.current?.click()} className="btn-ghost !px-4">📂 Upload .txt</button>
             <button onClick={() => setShowExport(true)} className="btn-ghost !px-4">📤 Export</button>
             <button onClick={() => setShowSettings(true)} className="btn-ghost">⚙️</button>
           </div>
@@ -445,6 +535,15 @@ export default function EditorClient() {
           </div>
         </div>
       </div>
+
+      {/* Hidden file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".txt,.md,.text"
+        onChange={handleFileUpload}
+        className="hidden"
+      />
 
       {/* Settings modal */}
       {showSettings && (
