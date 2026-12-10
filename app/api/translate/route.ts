@@ -12,19 +12,54 @@ Rules:
 6. Do NOT include the original Chinese in your output.`;
 
 /**
+ * Split long text into chunks for MyMemory (5000 char limit per request).
+ */
+function splitText(text: string, maxLen = 4000): string[] {
+  if (text.length <= maxLen) return [text];
+  const chunks: string[] = [];
+  const sentences = text.split(/(?<=[。！？.!?\n])/);
+  let buf = '';
+  for (const s of sentences) {
+    if ((buf + s).length > maxLen) {
+      if (buf) chunks.push(buf.trim());
+      buf = s;
+    } else {
+      buf += s;
+    }
+  }
+  if (buf) chunks.push(buf.trim());
+  return chunks.filter(c => c.length > 0);
+}
+
+/**
  * MyMemory free translator — no API key, no geographic restrictions.
- * Quality is lower than Gemini but works everywhere.
+ * Handles chunking for long text.
  */
 async function translateWithMyMemory(text: string): Promise<string | null> {
   try {
-    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=zh|my`;
-    const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const result = data?.responseData?.translatedText;
-    if (!result || typeof result !== 'string') return null;
-    return result;
-  } catch {
+    const chunks = splitText(text);
+    const results: string[] = [];
+
+    for (let i = 0; i < chunks.length; i++) {
+      const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunks[i])}&langpair=zh|my`;
+      const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+      if (!resp.ok) {
+        console.warn('[MyMemory] chunk', i, 'failed: HTTP', resp.status);
+        continue;
+      }
+      const data = await resp.json();
+      const translated = data?.responseData?.translatedText;
+      if (typeof translated === 'string' && translated.trim()) {
+        results.push(translated.trim());
+      }
+      // Small delay between chunks to respect rate limit
+      if (i < chunks.length - 1) await new Promise(r => setTimeout(r, 300));
+    }
+
+    if (results.length === 0) return null;
+    return results.join('\n\n').trim();
+  } catch (e: any) {
+    console.warn('[MyMemory] exception:', e?.message);
     return null;
   }
 }
@@ -77,9 +112,9 @@ export async function POST(request: NextRequest) {
     }
 
     const apiKey = process.env.GEMINI_API_KEY || userKey;
-    const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 
-    // Try Gemini first (best quality)
+    // --- Step 1: Try Gemini (best quality) ---
+    let geminiNote = '';
     if (apiKey) {
       const gemini = await translateWithGemini(text, apiKey);
       if (gemini.ok) {
@@ -89,34 +124,35 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Location not supported → fall back silently
+      // Gemini failed — ANY reason (geo-block, bad key, etc.) → fallback
       const errMsg = gemini.error.toLowerCase();
-      const isGeoBlocked = errMsg.includes('location') && errMsg.includes('not support');
-      const isKeyInvalid = errMsg.includes('api key not valid') || errMsg.includes('apikey');
-
-      if (isKeyInvalid && !process.env.GEMINI_API_KEY) {
-        // User-supplied key is invalid — tell them
-        return NextResponse.json(
-          { error: '❌ API Key 无效 — 请检查 Key 是否正确，或去 aistudio.google.com/apikey 重新生成' },
-          { status: 401 }
-        );
+      if (errMsg.includes('location') && errMsg.includes('not support')) {
+        geminiNote = '⚠️ Gemini 因地区限制不可用，已自动切换到免费翻译';
+      } else if (errMsg.includes('api key not valid') || errMsg.includes('apikey')) {
+        geminiNote = '⚠️ API Key 无效，已自动切换到免费翻译';
+      } else {
+        geminiNote = `⚠️ Gemini 不可用（${gemini.error.slice(0, 40)}），已自动切换`;
       }
-
       console.warn('[translate] Gemini failed, falling back to MyMemory:', gemini.error);
     }
 
-    // Fallback: MyMemory (free, global, no key)
+    // --- Step 2: Always fall through to MyMemory ---
     const myMemory = await translateWithMyMemory(text);
     if (myMemory) {
       return NextResponse.json(
-        { translation: myMemory, model: 'mymemory', engine: 'mymemory', note: 'Gemini unavailable — used free fallback' },
+        {
+          translation: myMemory,
+          model: 'mymemory',
+          engine: 'mymemory',
+          note: geminiNote || '使用免费翻译（MyMemory）'
+        },
         { headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
     // Both failed
     return NextResponse.json(
-      { error: '翻译服务暂时不可用，请稍后再试' },
+      { error: '翻译服务暂时不可用 — MyMemory 免费服务也挂了，请稍后再试' },
       { status: 502 }
     );
   } catch (e: any) {
@@ -132,7 +168,7 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     service: 'cmtrans-novel-portal',
-    hasGeminiKey: !!process.env.GEMINI_API_KEY,
+    hasGeminiKey: !!(process.env.GEMINI_API_KEY || process.env.HAS_USER_KEY),
     model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
     fallback: 'mymemory (always available)'
   });
