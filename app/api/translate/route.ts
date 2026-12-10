@@ -14,7 +14,7 @@ Rules:
 /**
  * Split long text into chunks for MyMemory (5000 char limit per request).
  */
-function splitText(text: string, maxLen = 4000): string[] {
+function splitText(text: string, maxLen = 1500): string[] {
   if (text.length <= maxLen) return [text];
   const chunks: string[] = [];
   const sentences = text.split(/(?<=[。！？.!?\n])/);

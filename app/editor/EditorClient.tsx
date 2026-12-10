@@ -159,13 +159,35 @@ export default function EditorClient() {
     try {
       const result = await translateChunk(source);
       if (result) {
+        // Also split into paragraphs so Paragraph Mode shows the translation too
+        const myanmarParas = result.split(/\n+/).filter(s => s.trim());
+        const n = currentChapter.paragraphs.length;
+        const filledParas = currentChapter.paragraphs.map((p, idx) => {
+          let seg: string;
+          if (myanmarParas.length === n) {
+            seg = myanmarParas[idx] || '';
+          } else if (myanmarParas.length > 0) {
+            // Distribute proportionally by character count
+            const total = currentChapter.paragraphs.reduce((s, pp) => s + pp.source.length, 0);
+            const start = currentChapter.paragraphs.slice(0, idx).reduce((s, pp) => s + pp.source.length, 0);
+            const end = start + p.source.length;
+            const allChars = result;
+            const from = Math.floor((start / total) * allChars.length);
+            const to = Math.floor((end / total) * allChars.length);
+            seg = allChars.slice(from, to).trim();
+          } else {
+            seg = '';
+          }
+          return { ...p, target: seg || p.target, translated: true, autoTranslated: true };
+        });
+
         persist(p => ({
           ...p,
           chapters: p.chapters.map((c, i) => i === chapterIdx
-            ? { ...c, sourceFull: source, targetFull: result, autoTranslatedFull: true }
+            ? { ...c, sourceFull: source, targetFull: result, autoTranslatedFull: true, paragraphs: filledParas }
             : c)
         }));
-        showToast('Full chapter translated ✓', 'success');
+        showToast('Full chapter translated ✓ (paragraphs synced too)', 'success');
       }
     } catch (e: any) {
       showToast(e.message || 'Translation failed', 'error');
