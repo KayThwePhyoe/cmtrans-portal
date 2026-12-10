@@ -11,6 +11,7 @@ export default function EditorClient() {
   const [mode, setMode] = useState<'paragraph' | 'fulltext'>('paragraph');
   const [apiKey, setApiKey] = useState('');
   const [showSettings, setShowSettings] = useState(false);
+  const [showExport, setShowExport] = useState(false);
   const [translating, setTranslating] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: string } | null>(null);
   const [activePara, setActivePara] = useState<number | null>(null);
@@ -168,6 +169,108 @@ export default function EditorClient() {
     }
   };
 
+  // --- Export helpers ---
+  const buildTargetText = () => {
+    if (mode === 'fulltext' && currentChapter?.targetFull?.trim()) {
+      return currentChapter.targetFull;
+    }
+    return currentChapter?.paragraphs
+      .filter(p => p.target.trim())
+      .map(p => p.target)
+      .join('\n\n') || '';
+  };
+
+  const buildSourceText = () => {
+    if (mode === 'fulltext' && currentChapter?.sourceFull?.trim()) {
+      return currentChapter.sourceFull;
+    }
+    return currentChapter?.paragraphs.map(p => p.source).join('\n\n') || '';
+  };
+
+  const downloadFile = (content: string, filename: string, mime: string) => {
+    const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 500);
+    showToast(`Downloaded: ${filename} ✓`, 'success');
+    setShowExport(false);
+  };
+
+  const doExport = (format: 'txt-target' | 'txt-bilingual' | 'md' | 'txt-all') => {
+    if (!project || !currentChapter) return;
+    const safeName = (project.name + '_' + currentChapter.name).replace(/[\\/:*?"<>|]/g, '_');
+
+    if (format === 'txt-target') {
+      const text = buildTargetText();
+      if (!text.trim()) { showToast('No translation yet', 'warning'); return; }
+      downloadFile(text, `${safeName}_Burmese.txt`, 'text/plain');
+    }
+
+    else if (format === 'txt-bilingual') {
+      const src = buildSourceText().split('\n\n');
+      const tgt = (mode === 'fulltext' && currentChapter?.targetFull?.trim())
+        ? currentChapter.targetFull.split('\n\n')
+        : currentChapter?.paragraphs.filter(p => p.target.trim()).map(p => p.target) || [];
+      const lines: string[] = [];
+      const max = Math.max(src.length, tgt.length);
+      for (let i = 0; i < max; i++) {
+        if (src[i]) lines.push(`CN: ${src[i]}`);
+        if (tgt[i]) lines.push(`MY: ${tgt[i]}`);
+        lines.push('');
+      }
+      downloadFile(lines.join('\n'), `${safeName}_Bilingual.txt`, 'text/plain');
+    }
+
+    else if (format === 'md') {
+      const lines: string[] = [];
+      lines.push(`# ${project.name}`);
+      if (project.author) lines.push(`*Author: ${project.author}*`);
+      lines.push('');
+      for (let ci = 0; ci < project.chapters.length; ci++) {
+        const ch = project.chapters[ci];
+        lines.push(`## Chapter ${ch.id} · ${ch.name}`);
+        lines.push('');
+        if (ci === chapterIdx) {
+          // Use current editor data
+          const tgt = buildTargetText();
+          if (tgt.trim()) {
+            lines.push(tgt);
+          } else {
+            lines.push('*（尚未翻译）*');
+          }
+        } else {
+          const tgt = ch.paragraphs.filter(p => p.target.trim()).map(p => p.target).join('\n\n');
+          if (tgt.trim()) lines.push(tgt);
+          else lines.push('*（尚未翻译）*');
+        }
+        lines.push('');
+      }
+      downloadFile(lines.join('\n'), `${safeName}.md`, 'text/markdown');
+    }
+
+    else if (format === 'txt-all') {
+      // 导出所有章节的纯译文 TXT
+      const lines: string[] = [];
+      for (let ci = 0; ci < project.chapters.length; ci++) {
+        const ch = project.chapters[ci];
+        lines.push(`=== Chapter ${ch.id} · ${ch.name} ===`);
+        lines.push('');
+        if (ci === chapterIdx) {
+          const tgt = buildTargetText();
+          if (tgt.trim()) lines.push(tgt);
+        } else {
+          const tgt = ch.paragraphs.filter(p => p.target.trim()).map(p => p.target).join('\n\n');
+          if (tgt.trim()) lines.push(tgt);
+        }
+        lines.push('');
+      }
+      downloadFile(lines.join('\n'), `${project.name}_ALL_Burmese.txt`, 'text/plain');
+    }
+  };
+
   // --- Fulltext mode handlers ---
   const setFulltextTarget = (val: string) => {
     if (!currentChapter) return;
@@ -243,6 +346,7 @@ export default function EditorClient() {
                 🤖 Translate Full
               </button>
             )}
+            <button onClick={() => setShowExport(true)} className="btn-ghost !px-4">📤 Export</button>
             <button onClick={() => setShowSettings(true)} className="btn-ghost">⚙️</button>
           </div>
         </div>
@@ -373,6 +477,61 @@ export default function EditorClient() {
             >
               Save Settings
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Export modal */}
+      {showExport && (
+        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => setShowExport(false)}>
+          <div className="card w-full max-w-md p-6" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-bold">Export Translation</h2>
+              <button onClick={() => setShowExport(false)} className="text-[var(--color-text-muted)] hover:text-[var(--color-text)] text-xl leading-none">×</button>
+            </div>
+            <p className="text-xs text-[var(--color-text-muted)] mb-4">Project: {project?.name} · Chapter {currentChapter?.name}</p>
+
+            <div className="space-y-2">
+              <button onClick={() => doExport('txt-target')} className="w-full text-left p-3 rounded-lg bg-[var(--color-surface-2)] hover:bg-[var(--color-surface-2)]/70 border border-[var(--color-border)] hover:border-[var(--color-accent)] transition-colors group">
+                <div className="flex items-center gap-3">
+                  <span className="text-xl">📄</span>
+                  <div>
+                    <div className="text-sm font-medium text-[var(--color-text)]">纯译文 TXT · Burmese Only</div>
+                    <div className="text-xs text-[var(--color-text-muted)]">当前章节的缅甸语译文</div>
+                  </div>
+                </div>
+              </button>
+
+              <button onClick={() => doExport('txt-bilingual')} className="w-full text-left p-3 rounded-lg bg-[var(--color-surface-2)] hover:bg-[var(--color-surface-2)]/70 border border-[var(--color-border)] hover:border-[var(--color-accent)] transition-colors group">
+                <div className="flex items-center gap-3">
+                  <span className="text-xl">🔗</span>
+                  <div>
+                    <div className="text-sm font-medium text-[var(--color-text)]">双语对照 TXT · Bilingual</div>
+                    <div className="text-xs text-[var(--color-text-muted)]">中文 / Burmese 逐段对照</div>
+                  </div>
+                </div>
+              </button>
+
+              <button onClick={() => doExport('md')} className="w-full text-left p-3 rounded-lg bg-[var(--color-surface-2)] hover:bg-[var(--color-surface-2)]/70 border border-[var(--color-border)] hover:border-[var(--color-accent)] transition-colors group">
+                <div className="flex items-center gap-3">
+                  <span className="text-xl">📝</span>
+                  <div>
+                    <div className="text-sm font-medium text-[var(--color-text)]">Markdown · 完整章节</div>
+                    <div className="text-xs text-[var(--color-text-muted)]">带标题，适合发布到博客</div>
+                  </div>
+                </div>
+              </button>
+
+              <button onClick={() => doExport('txt-all')} className="w-full text-left p-3 rounded-lg bg-[var(--color-surface-2)] hover:bg-[var(--color-surface-2)]/70 border border-[var(--color-border)] hover:border-[var(--color-accent)] transition-colors group">
+                <div className="flex items-center gap-3">
+                  <span className="text-xl">📚</span>
+                  <div>
+                    <div className="text-sm font-medium text-[var(--color-text)]">全书 TXT · All Chapters</div>
+                    <div className="text-xs text-[var(--color-text-muted)]">所有已翻译章节合并</div>
+                  </div>
+                </div>
+              </button>
+            </div>
           </div>
         </div>
       )}
